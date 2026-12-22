@@ -1,284 +1,317 @@
-import pandas as pd
+"""Premier League season simulator.
+
+Every team gets an attack and a defence rating, learned from the goals, shots and
+betting odds of its recent matches with a time-weighted Poisson model. Seasons are then simulated by drawing scores
+from those ratings, so a match's result always follows from its score.
+"""
+from functools import lru_cache
+from pathlib import Path
+
 import numpy as np
-import xgboost as xgb
-from sklearn.model_selection import train_test_split, GridSearchCV
-from sklearn.metrics import accuracy_score, f1_score, make_scorer
-from sklearn.preprocessing import StandardScaler, LabelEncoder
-from collections import deque
+import pandas as pd
+from scipy.optimize import minimize
+from scipy.stats import poisson
 
-def run_epl_simulation(teams):
+DATA_FILE = Path(__file__).resolve().parent / "matches.csv"
+REQUIRED_COLS = [
+    "Date", "Division", "HomeTeam", "AwayTeam", "HomeGoals", "AwayGoals",
+    "HomeShots", "AwayShots", "HomeTarget", "AwayTarget", "HomeCorners", "AwayCorners",
+    "OddsHome", "OddsDraw", "OddsAway",
+]
+
+# Tuned with backtest.py.
+GOALS_WEIGHT, SHOTS_WEIGHT, ODDS_WEIGHT = 0.3, 0.1, 0.6
+HALF_LIFE_DAYS = 135   # a match this old counts half as much as one played today
+MAX_AGE_DAYS = 7 * HALF_LIFE_DAYS  # older matches carry almost no weight, so skip them
+PRIOR_STRENGTH = 0.3   # how strongly ratings are pulled towards their starting level
+RATING_SD = 0.10       # uncertainty in each rating, redrawn for every simulated season
+
+SECOND_TIER_RATING = -0.25  # starting level outside the top flight (0 = average top-flight club)
+# Goals per shot on target, other shot and corner, fitted on 2000-01 to 2011-12.
+SHOT_VALUES = np.array([0.2035, 0.0193, -0.0143])
+GOALS_PER_MATCH = 2.7
+
+N_SIMULATIONS = 2000
+
+# Full club name -> name used in the dataset (only where they differ).
+DATASET_NAMES = {
+    "Birmingham City": "Birmingham",
+    "Blackburn Rovers": "Blackburn",
+    "Bolton Wanderers": "Bolton",
+    "Bradford City": "Bradford",
+    "Brighton & Hove Albion": "Brighton",
+    "Cardiff City": "Cardiff",
+    "Charlton Athletic": "Charlton",
+    "Coventry City": "Coventry",
+    "Derby County": "Derby",
+    "Huddersfield Town": "Huddersfield",
+    "Hull City": "Hull",
+    "Ipswich Town": "Ipswich",
+    "Leeds United": "Leeds",
+    "Leicester City": "Leicester",
+    "Luton Town": "Luton",
+    "Manchester City": "Man City",
+    "Manchester United": "Man United",
+    "Newcastle United": "Newcastle",
+    "Norwich City": "Norwich",
+    "Nottingham Forest": "Nott'm Forest",
+    "Queens Park Rangers": "QPR",
+    "Sheffield Wednesday": "Sheffield Weds",
+    "Stoke City": "Stoke",
+    "Swansea City": "Swansea",
+    "Tottenham Hotspur": "Tottenham",
+    "West Bromwich Albion": "West Brom",
+    "West Ham United": "West Ham",
+    "Wigan Athletic": "Wigan",
+    "Wolverhampton Wanderers": "Wolves",
+}
+
+
+def outcome_probs(home_rate, away_rate):
+    """P(home win), P(draw), P(away win) for each pair of expected goals."""
+    goals = np.arange(16)
+    home = poisson.pmf(goals, np.asarray(home_rate)[:, None])
+    away = poisson.pmf(goals, np.asarray(away_rate)[:, None])
+    grid = home[:, :, None] * away[:, None, :]
+    margin = goals[:, None] - goals[None, :]
+    probs = np.stack([grid[:, m].sum(axis=1) for m in (margin > 0, margin == 0, margin < 0)], axis=1)
+    return probs / probs.sum(axis=1, keepdims=True)
+
+
+def goals_from_odds(odds):
+    """Expected (home, away) goals implied by home/draw/away odds; NaN where missing."""
+    expected = np.full((len(odds), 2), np.nan)
+    valid = (np.nan_to_num(odds) > 1).all(axis=1)
+    chances = 1 / odds[valid]
+    chances /= chances.sum(axis=1, keepdims=True)
+    target = chances[:, 0] - chances[:, 2]
+    # Bisect on the home side's share of the goals until the win chances match.
+    low, high = np.full(len(target), 0.02), np.full(len(target), 0.98)
+    for _ in range(25):
+        share = (low + high) / 2
+        probs = outcome_probs(GOALS_PER_MATCH * share, GOALS_PER_MATCH * (1 - share))
+        too_low = probs[:, 0] - probs[:, 2] < target
+        low, high = np.where(too_low, share, low), np.where(too_low, high, share)
+    expected[valid] = GOALS_PER_MATCH * np.column_stack([share, 1 - share])
+    return expected
+
+
+def goals_from_shots(matches, side):
+    on_target = matches[f"{side}Target"]
+    counts = [on_target, matches[f"{side}Shots"] - on_target, matches[f"{side}Corners"]]
+    return np.maximum(np.column_stack(counts).astype(float) @ SHOT_VALUES, 0.05)
+
+
+def add_performance(matches):
+    """Add how well each side played, in goals: a mix of goals, shots and odds."""
+    odds_goals = goals_from_odds(matches[["OddsHome", "OddsDraw", "OddsAway"]].to_numpy(dtype=float))
+    weights = np.array([GOALS_WEIGHT, SHOTS_WEIGHT, ODDS_WEIGHT])
+    for i, side in enumerate(("Home", "Away")):
+        signals = np.column_stack([
+            matches[f"{side}Goals"].astype(float), goals_from_shots(matches, side), odds_goals[:, i],
+        ])
+        used = weights * ~np.isnan(signals)
+        matches[f"{side}Performance"] = (used * np.nan_to_num(signals)).sum(axis=1) / used.sum(axis=1)
+    return matches
+
+
+def load_matches(path=DATA_FILE, recent_only=False):
+    matches = pd.read_csv(path, parse_dates=["Date"])
+    missing = [col for col in REQUIRED_COLS if col not in matches.columns]
+    if missing:
+        raise ValueError(f"{path.name} is missing columns {missing}.")
+    if recent_only:
+        matches = matches[matches["Date"] > matches["Date"].max() - pd.Timedelta(days=MAX_AGE_DAYS)]
+    matches = matches.sort_values("Date", kind="stable").reset_index(drop=True)
+    # A season is named after the year it starts in. 2019-20 finished in late July.
+    matches["Season"] = matches["Date"].dt.year - (matches["Date"].dt.month < 8)
+    return add_performance(matches)
+
+
+class GoalsModel:
+    """expected goals = exp(venue average + own attack - opponent defence)"""
+
+    def fit(self, matches, as_of=None):
+        as_of = as_of or matches["Date"].max() + pd.Timedelta(days=1)
+        age = (as_of - matches["Date"]).dt.days
+        recent = (age > 0) & (age < MAX_AGE_DAYS)
+        matches = matches[recent]
+        weight = 0.5 ** (age[recent].to_numpy() / HALF_LIFE_DAYS)
+
+        self.teams = sorted(set(matches["HomeTeam"]) | set(matches["AwayTeam"]))
+        self.index = {team: i for i, team in enumerate(self.teams)}
+        n = len(self.teams)
+        home = matches["HomeTeam"].map(self.index).to_numpy()
+        away = matches["AwayTeam"].map(self.index).to_numpy()
+        home_goals = matches["HomePerformance"].to_numpy()
+        away_goals = matches["AwayPerformance"].to_numpy()
+        top_flight = (matches["Division"] == "E0").to_numpy()
+
+        # Fixed rather than fitted, so that a rating of 0 means "average top-flight club".
+        self.log_home = np.log(np.average(home_goals[top_flight], weights=weight[top_flight]))
+        self.log_away = np.log(np.average(away_goals[top_flight], weights=weight[top_flight]))
+
+        latest_division = np.zeros(n, dtype=bool)
+        for h, a, top in zip(home, away, top_flight):
+            latest_division[h] = latest_division[a] = top
+        prior = np.tile(np.where(latest_division, 0.0, SECOND_TIER_RATING), 2)
+        second_tier = (~top_flight).astype(float)
+
+        def loss(params):
+            attack, defence, scoring = params[:n], params[n:2 * n], params[2 * n]
+            home_rate = np.exp(self.log_home + second_tier * scoring + attack[home] - defence[away])
+            away_rate = np.exp(self.log_away + second_tier * scoring + attack[away] - defence[home])
+            pull = params[:2 * n] - prior
+            value = (
+                weight @ (home_rate - home_goals * np.log(home_rate))
+                + weight @ (away_rate - away_goals * np.log(away_rate))
+                + PRIOR_STRENGTH / 2 * pull @ pull
+            )
+            home_err = weight * (home_rate - home_goals)
+            away_err = weight * (away_rate - away_goals)
+            grad_attack = np.bincount(home, home_err, n) + np.bincount(away, away_err, n)
+            grad_defence = -np.bincount(away, home_err, n) - np.bincount(home, away_err, n)
+            gradient = np.concatenate([grad_attack, grad_defence]) + PRIOR_STRENGTH * pull
+            return value, np.append(gradient, second_tier @ (home_err + away_err))
+
+        params = minimize(loss, np.append(prior, 0.0), jac=True, method="L-BFGS-B").x
+        self.attack, self.defence = params[:n], params[n:2 * n]
+        return self
+
+    def ratings(self, teams):
+        """Attack and defence arrays; teams without recent matches get the second-tier level."""
+        known = [self.index.get(team) for team in teams]
+        attack = [SECOND_TIER_RATING if i is None else self.attack[i] for i in known]
+        defence = [SECOND_TIER_RATING if i is None else self.defence[i] for i in known]
+        return np.array(attack), np.array(defence)
+
+
+def generate_schedule(teams):
+    """Double round robin with home and away games spread evenly.
+
+    The second half repeats the first with venues swapped.
+    """
+    n = len(teams)
+    order = list(teams)
+    first_half = []
+    for week in range(n - 1):
+        games = []
+        for j in range(n // 2):
+            pair = (order[j], order[n - 1 - j])
+            swap = week % 2 if j == 0 else j % 2
+            games.append(pair[::-1] if swap else pair)
+        first_half.append(games)
+        order = [order[0], order[-1]] + order[1:-1]
+    return first_half + [[(a, h) for h, a in games] for games in first_half]
+
+
+def simulate_goals(model, dataset_names, home, away, n_sims, rng, rating_sd=RATING_SD):
+    """Goals for every match in every simulated season, shape (n_sims, n_matches)."""
+    attack, defence = model.ratings(dataset_names)
+    shape = (n_sims, len(dataset_names))
+    attack = attack + rng.normal(0, rating_sd, shape)
+    defence = defence + rng.normal(0, rating_sd, shape)
+    home_goals = rng.poisson(np.exp(model.log_home + attack[:, home] - defence[:, away]))
+    away_goals = rng.poisson(np.exp(model.log_away + attack[:, away] - defence[:, home]))
+    return home_goals, away_goals
+
+
+def season_totals(home, away, home_goals, away_goals, n_teams):
+    """Points, goals for and goals against per team, each (n_sims, n_teams)."""
+    is_home = np.eye(n_teams, dtype=int)[home]
+    is_away = np.eye(n_teams, dtype=int)[away]
+    draw = home_goals == away_goals
+    home_points = 3 * (home_goals > away_goals) + draw
+    away_points = 3 * (away_goals > home_goals) + draw
+    points = home_points @ is_home + away_points @ is_away
+    scored = home_goals @ is_home + away_goals @ is_away
+    conceded = away_goals @ is_home + home_goals @ is_away
+    return points, scored, conceded
+
+
+def make_table(teams, points, scored, conceded, **extra):
+    table = pd.DataFrame({
+        "Team": teams,
+        "Points": points,
+        "Goal Difference": scored - conceded,
+        "Goals Scored": scored,
+        "Goals Conceded": conceded,
+        **extra,
+    })
+    order = ["Points", "Goal Difference", "Goals Scored"]
+    return table.sort_values(order, ascending=False).reset_index(drop=True)
+
+
+@lru_cache(maxsize=1)
+def fitted_model():
+    return GoalsModel().fit(load_matches(recent_only=True))
+
+
+def run_epl_simulation(teams, n_sims=N_SIMULATIONS, seed=None):
+    """Simulate a season for 20 teams.
+
+    Returns one season week by week ("weekly_results", "fixtures", "final_standings")
+    and the average over n_sims seasons with finishing chances ("avg_standings").
+    """
+    teams = sorted(teams)
+    if len(teams) != 20 or len(set(teams)) != 20:
+        return {"error": "Please provide exactly 20 different teams."}
     try:
-        epl_matches = pd.read_csv("final_dataset.csv")
+        model = fitted_model()
     except FileNotFoundError:
-        return {"error": "Error: 'final_dataset.csv' not found. Ensure the file is in the directory."}
+        return {"error": f"'{DATA_FILE.name}' not found. It should be next to main.py."}
+    except ValueError as e:
+        return {"error": str(e)}
 
+    rng = np.random.default_rng(seed)
+    n = len(teams)
+    schedule = generate_schedule([int(i) for i in rng.permutation(n)])
+    home, away = np.array([game for week in schedule for game in week]).T
+    dataset_names = [DATASET_NAMES.get(team, team) for team in teams]
+    home_goals, away_goals = simulate_goals(model, dataset_names, home, away, n_sims, rng)
 
-    required_cols = ['Date', 'HomeTeam', 'AwayTeam', 'FTHG', 'FTAG', 'HTFormPts', 'ATFormPts', 'HTWinStreak3', 'ATWinStreak3', 'HTGS', 'ATGS', 'DiffPts', 'HTGD', 'ATGD', 'HTGC', 'ATGC']
-    optional_cols = ['HM1', 'HM2', 'HM3', 'AM1', 'AM2', 'AM3']
-    missing_cols = [col for col in required_cols if col not in epl_matches.columns]
-    if missing_cols:
-        return {"error": f"Error: Missing columns {missing_cols}. Check dataset."}
-    match_history_available = all(col in epl_matches.columns for col in optional_cols)
+    weekly_results = []
+    fixtures = []
+    form = [""] * n
+    per_week = n // 2
+    for week in range(1, len(schedule) + 1):
+        results = []
+        scores = []
+        for m in range((week - 1) * per_week, week * per_week):
+            hg, ag = home_goals[0, m], away_goals[0, m]
+            label = "Home Win" if hg > ag else "Away Win" if ag > hg else "Draw"
+            results.append(f"{teams[home[m]]} {hg}-{ag} {teams[away[m]]} ({label})")
+            scores.append((teams[home[m]], int(hg), int(ag), teams[away[m]]))
+            form[home[m]] += "W" if hg > ag else "L" if ag > hg else "D"
+            form[away[m]] += "W" if ag > hg else "L" if hg > ag else "D"
+        fixtures.append(scores)
+        played = slice(0, week * per_week)
+        totals = season_totals(home[played], away[played],
+                               home_goals[:1, played], away_goals[:1, played], n)
+        table = make_table(
+            teams, *(t[0] for t in totals),
+            Won=[f.count("W") for f in form],
+            Drawn=[f.count("D") for f in form],
+            Lost=[f.count("L") for f in form],
+            Form=[f[-5:] for f in form],
+        )
+        weekly_results.append((week, results, table))
 
-
-    epl_matches['Date'] = pd.to_datetime(epl_matches['Date'], format='%d/%m/%y', errors='coerce')
-    if epl_matches['Date'].notna().any():
-        epl_matches = epl_matches[epl_matches['Date'].dt.year >= 2010]
-    else:
-        epl_matches['Date'] = pd.NaT
-
-
-    MATCH_HOME_COL = 'HomeTeam'
-    MATCH_AWAY_COL = 'AwayTeam'
-    MATCH_HOME_SCORE = 'FTHG'
-    MATCH_AWAY_SCORE = 'FTAG'
-
-
-    epl_matches['outcome'] = np.where(epl_matches[MATCH_HOME_SCORE] > epl_matches[MATCH_AWAY_SCORE], 'H',
-                                      np.where(epl_matches[MATCH_HOME_SCORE] == epl_matches[MATCH_AWAY_SCORE], 'D', 'A'))
-    epl_matches['HTFormGD'] = epl_matches['HTGS'] - epl_matches['HTGC']
-    epl_matches['ATFormGD'] = epl_matches['ATGS'] - epl_matches['ATGC']
-
-
-    label_encoder = LabelEncoder()
-    epl_matches['outcome_encoded'] = label_encoder.fit_transform(epl_matches['outcome'])
-
-
-    features = ['HTFormPts', 'ATFormPts', 'HTWinStreak3', 'ATWinStreak3', 'HTGS', 'ATGS', 'DiffPts', 'HTGD', 'ATGD', 'HTFormGD', 'ATFormGD']
-    if match_history_available:
-        for col in ['HM1', 'HM2', 'HM3', 'AM1', 'AM2', 'AM3']:
-            epl_matches[col] = epl_matches[col].astype(str)
-        epl_matches = pd.get_dummies(epl_matches, columns=['HM1', 'HM2', 'HM3', 'AM1', 'AM2', 'AM3'], prefix=['HM1', 'HM2', 'HM3', 'AM1', 'AM2', 'AM3'])
-        dummy_cols = [col for col in epl_matches.columns if col.startswith(('HM1_', 'HM2_', 'HM3_', 'AM1_', 'AM2_', 'AM3_'))]
-        features.extend(dummy_cols)
-    epl_matches = epl_matches.dropna(subset=['outcome_encoded'] + features)
-
-
-    X = epl_matches[features]
-    y = epl_matches['outcome_encoded']
-
-
-    scaler = StandardScaler()
-    X = scaler.fit_transform(X)
-
-
-    if len(np.unique(y)) != 3:
-        return {"error": "Error: Dataset must include all outcomes (0, 1, 2). Check FTHG and FTAG."}
-
-    param_grid = {
-        'learning_rate': [0.1, 0.01],
-        'n_estimators': [40, 100],
-        'max_depth': [3, 5],
-        'min_child_weight': [1, 3],
-        'subsample': [0.8],
-        'colsample_bytree': [0.8]
-    }
-    clf = xgb.XGBClassifier(seed=42)
-    f1_scorer = make_scorer(f1_score, average='weighted')
-    model = GridSearchCV(clf, param_grid, scoring=f1_scorer, cv=5, n_jobs=-1)
-    X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=42, stratify=y)
-    model.fit(X_train, y_train)
-
-    # Base xG for all 51 teams
-    base_xg = {
-        "Arsenal": 2.0, "Aston Villa": 1.5, "Barnsley": 0.9, "Birmingham City": 1.2, "Blackburn Rovers": 1.4,
-        "Blackpool": 1.1, "Bolton Wanderers": 1.3, "Bournemouth": 1.4, "Bradford City": 0.9, "Brentford": 1.5,
-        "Brighton & Hove Albion": 1.4, "Burnley": 1.2, "Cardiff City": 1.1, "Charlton Athletic": 1.2, "Chelsea": 2.1,
-        "Coventry City": 1.0, "Crystal Palace": 1.3, "Derby County": 1.0, "Everton": 1.6, "Fulham": 1.3,
-        "Huddersfield Town": 1.1, "Hull City": 1.2, "Ipswich Town": 1.1, "Leeds United": 1.5, "Leicester City": 1.5,
-        "Liverpool": 2.0, "Manchester City": 2.2, "Manchester United": 2.0, "Middlesbrough": 1.2, "Newcastle United": 1.5,
-        "Norwich City": 1.2, "Nottingham Forest": 1.3, "Oldham Athletic": 0.8, "Portsmouth": 1.2, "Queens Park Rangers": 1.2,
-        "Reading": 1.1, "Sheffield United": 1.2, "Sheffield Wednesday": 1.0, "Southampton": 1.4, "Stoke City": 1.3,
-        "Sunderland": 1.2, "Swansea City": 1.3, "Swindon Town": 0.8, "Tottenham Hotspur": 1.9, "Watford": 1.3,
-        "West Bromwich Albion": 1.3, "West Ham United": 1.5, "Wigan Athletic": 1.2, "Wolverhampton Wanderers": 1.4,
-        "Luton Town": 1.1
-    }
-
-
-    def compute_team_xg(team, matches):
-        home_matches = matches[matches[MATCH_HOME_COL] == team]
-        away_matches = matches[matches[MATCH_AWAY_COL] == team]
-        total_matches = len(home_matches) + len(away_matches)
-        if total_matches < 10:
-            return base_xg.get(team, 1.0)
-        goals_scored = home_matches[MATCH_HOME_SCORE].sum() + away_matches[MATCH_AWAY_SCORE].sum()
-        goals_conceded = home_matches[MATCH_AWAY_SCORE].sum() + away_matches[MATCH_HOME_SCORE].sum()
-        avg_goals_scored = goals_scored / total_matches if total_matches > 0 else 1.0
-        avg_goals_conceded = goals_conceded / total_matches if total_matches > 0 else 1.0
-        xg = (avg_goals_scored + (2.0 - avg_goals_conceded)) / 2
-        return max(0.5, min(3.0, xg))
-
-    team_xg = {team: compute_team_xg(team, epl_matches) for team in teams}
-
-    # Generate schedule
-    def generate_schedule(teams):
-        n = len(teams)
-        matches = []
-        for i in range(n - 1):
-            week_matches = []
-            for j in range(n // 2):
-                home = teams[j]
-                away = teams[n - 1 - j]
-                week_matches.append((home, away))
-            matches.append(week_matches)
-            teams = [teams[0]] + [teams[-1]] + teams[1:-1]
-        second_half = [[(away, home) for home, away in week] for week in matches]
-        return matches + second_half
-
-    schedule = generate_schedule(teams)
-
-
-    def estimate_score(outcome, matches, team1, team2, team_xg):
-        avg_goals = matches[[MATCH_HOME_SCORE, MATCH_AWAY_SCORE]].mean()
-        xg1 = team_xg.get(team1, 1.0)
-        xg2 = team_xg.get(team2, 1.0)
-        strength_factor = (xg1 / xg2) ** 1.2
-        outcome_str = label_encoder.inverse_transform([outcome])[0]
-        if outcome_str == 'H':
-            home_goals = max(1, int(np.random.normal(avg_goals[MATCH_HOME_SCORE] * strength_factor, 0.2)))
-            away_goals = max(0, int(np.random.normal(avg_goals[MATCH_AWAY_SCORE] / strength_factor, 0.2)))
-        elif outcome_str == 'A':
-            home_goals = max(0, int(np.random.normal(avg_goals[MATCH_HOME_SCORE] / strength_factor, 0.2)))
-            away_goals = max(1, int(np.random.normal(avg_goals[MATCH_AWAY_SCORE] * strength_factor, 0.2)))
-        else:
-            home_goals = max(0, int(np.random.normal(avg_goals[MATCH_HOME_SCORE], 0.2)))
-            away_goals = max(0, int(np.random.normal(avg_goals[MATCH_AWAY_SCORE], 0.2)))
-        return (home_goals, away_goals)
-
-    def simulate_match(team1, team2, model, features, matches, scaler, team_xg, team_form):
-        default_stats = matches[features].mean().to_dict()
-        if team1 in ['Ipswich', 'Leicester', 'Southampton']:
-            default_stats.update({'HTFormPts': 1.0, 'HTGS': 3.0, 'HTGD': -20.0, 'HTFormGD': -20.0})
-            if match_history_available:
-                default_stats.update({f'HM{i}_{x}': 0.1 for i in [1, 2, 3] for x in ['W', 'D', 'L']})
-                default_stats.update({f'HM1_L': 0.5, f'HM2_L': 0.5, f'HM3_L': 0.5})
-        if team2 in ['Ipswich', 'Leicester', 'Southampton']:
-            default_stats.update({'ATFormPts': 1.0, 'ATGS': 3.0, 'ATGD': -20.0, 'ATFormGD': -20.0})
-            if match_history_available:
-                default_stats.update({f'AM{i}_{x}': 0.1 for i in [1, 2, 3] for x in ['W', 'D', 'L']})
-                default_stats.update({f'AM1_L': 0.5, f'AM2_L': 0.5, f'AM3_L': 0.5})
-        team1_home = matches[matches[MATCH_HOME_COL] == team1]
-        team2_away = matches[matches[MATCH_AWAY_COL] == team2]
-        feature_values = []
-        for f in features:
-            if f.startswith(('HM', 'AM')):
-                value = team1_home[f].mean() if (f.startswith('HM') and not team1_home.empty) else \
-                        team2_away[f].mean() if (f.startswith('AM') and not team2_away.empty) else default_stats[f]
-            else:
-                value = team1_home[f].mean() if (not team1_home.empty and f.startswith('HT')) else \
-                        team2_away[f].mean() if (not team2_away.empty and f.startswith('AT')) else default_stats[f]
-            feature_values.append(value)
-        X = np.array([feature_values])
-        X = scaler.transform(X)
-        probs = model.predict_proba(X)[0]
-        xg1 = team_xg.get(team1, 1.0)
-        xg2 = team_xg.get(team2, 1.0)
-        strength_diff = xg1 - xg2
-        adjustment = 0.9 * (1 / (1 + np.exp(-strength_diff)) - 0.5)
-        idx_H = list(model.classes_).index(label_encoder.transform(['H'])[0])
-        idx_A = list(model.classes_).index(label_encoder.transform(['A'])[0])
-        probs[idx_H] += adjustment
-        probs[idx_A] -= adjustment
-        probs = np.clip(probs, 0, 1)
-        probs /= probs.sum()
-        if len(probs) != 3:
-            probs = [1/3, 1/3, 1/3]
-        outcome_encoded = np.random.choice(model.classes_, p=probs)
-        outcome_str = label_encoder.inverse_transform([outcome_encoded])[0]
-        if outcome_str == 'H':
-            team_form[team1].append('W')
-            team_form[team2].append('L')
-        elif outcome_str == 'A':
-            team_form[team1].append('L')
-            team_form[team2].append('W')
-        else:
-            team_form[team1].append('D')
-            team_form[team2].append('D')
-        return outcome_encoded
-
-
-    def simulate_season_with_schedule(teams, schedule, model, features, matches, scaler, team_xg):
-        standings = {team: {'points': 0, 'goals_for': 0, 'goals_against': 0} for team in teams}
-        team_form = {team: deque(maxlen=5) for team in teams}
-        current_xg = team_xg.copy()
-        weekly_results = []
-        for week, week_matches in enumerate(schedule, 1):
-            week_results = []
-            for home_team, away_team in week_matches:
-                outcome_encoded = simulate_match(home_team, away_team, model, features, matches, scaler, current_xg, team_form)
-                home_goals, away_goals = estimate_score(outcome_encoded, matches, home_team, away_team, current_xg)
-                outcome_str = label_encoder.inverse_transform([outcome_encoded])[0]
-                if outcome_str == 'H':
-                    standings[home_team]['points'] += 3
-                    standings[home_team]['goals_for'] += home_goals
-                    standings[home_team]['goals_against'] += away_goals
-                    standings[away_team]['goals_for'] += away_goals
-                    standings[away_team]['goals_against'] += home_goals
-                    result = f"{home_team} {home_goals}-{away_goals} {away_team} (Home Win)"
-                    # Update xG
-                    current_xg[home_team] = min(3.0, current_xg[home_team] + 0.05)
-                    current_xg[away_team] = max(0.5, current_xg[away_team] - 0.05)
-                elif outcome_str == 'D':
-                    standings[home_team]['points'] += 1
-                    standings[away_team]['points'] += 1
-                    standings[home_team]['goals_for'] += home_goals
-                    standings[home_team]['goals_against'] += away_goals
-                    standings[away_team]['goals_for'] += away_goals
-                    standings[away_team]['goals_against'] += home_goals
-                    result = f"{home_team} {home_goals}-{away_goals} {away_team} (Draw)"
-
-                    gd_diff = home_goals - away_goals
-                    current_xg[home_team] = max(0.5, min(3.0, current_xg[home_team] + 0.01 * gd_diff))
-                    current_xg[away_team] = max(0.5, min(3.0, current_xg[away_team] - 0.01 * gd_diff))
-                else:
-                    standings[away_team]['points'] += 3
-                    standings[away_team]['goals_for'] += away_goals
-                    standings[away_team]['goals_against'] += home_goals
-                    standings[home_team]['goals_for'] += home_goals
-                    standings[home_team]['goals_against'] += away_goals
-                    result = f"{home_team} {home_goals}-{away_goals} {away_team} (Away Win)"
-                    # Update xG
-                    current_xg[away_team] = min(3.0, current_xg[away_team] + 0.05)
-                    current_xg[home_team] = max(0.5, current_xg[home_team] - 0.05)
-                week_results.append(result)
-            standings_df = pd.DataFrame([
-                {
-                    'Team': team,
-                    'Points': data['points'],
-                    'Goal Difference': data['goals_for'] - data['goals_against'],
-                    'Goals Scored': data['goals_for'],
-                    'Goals Conceded': data['goals_against']
-                }
-                for team, data in standings.items()
-            ]).sort_values(by=['Points', 'Goal Difference'], ascending=False).reset_index(drop=True)
-            weekly_results.append((week, week_results, standings_df))
-        return weekly_results, standings
-
-
-    weekly_results, final_standings = simulate_season_with_schedule(teams, schedule, model, features, epl_matches, scaler, team_xg)
-
-
-    def run_multiple_simulations(n_sims, teams, schedule, model, features, matches, scaler, team_xg):
-        all_standings = []
-        for _ in range(n_sims):
-            _, standings = simulate_season_with_schedule(teams, schedule, model, features, matches, scaler, team_xg)
-            all_standings.append(standings)
-        avg_standings = pd.DataFrame([
-            {
-                'Team': team,
-                'Points': np.mean([s[team]['points'] for s in all_standings]),
-                'Goal Difference': np.mean([s[team]['goals_for'] - s[team]['goals_against'] for s in all_standings]),
-                'Goals Scored': np.mean([s[team]['goals_for'] for s in all_standings]),
-                'Goals Conceded': np.mean([s[team]['goals_against'] for s in all_standings])
-            }
-            for team in teams
-        ]).sort_values(by=['Points', 'Goal Difference'], ascending=False).reset_index(drop=True)
-        return avg_standings
-
-    avg_standings = run_multiple_simulations(20, teams, schedule, model, features, epl_matches, scaler, team_xg)
-
+    points, scored, conceded = season_totals(home, away, home_goals, away_goals, n)
+    score = points * 1_000_000 + (scored - conceded) * 1_000 + scored
+    position = (-score).argsort(axis=1, kind="stable").argsort(axis=1) + 1
+    avg_standings = make_table(
+        teams, points.mean(axis=0), scored.mean(axis=0), conceded.mean(axis=0),
+        **{
+            "Title %": 100 * (position == 1).mean(axis=0),
+            "Top 4 %": 100 * (position <= 4).mean(axis=0),
+            "Relegation %": 100 * (position > n - 3).mean(axis=0),
+        },
+    )
     return {
         "weekly_results": weekly_results,
+        "fixtures": fixtures,
         "final_standings": weekly_results[-1][2],
-        "avg_standings": avg_standings
+        "avg_standings": avg_standings,
+        "n_sims": n_sims,
     }
