@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Premier League forecast</title>
+<meta name="description" content="Where every Premier League club is likely to finish, and the chances in every match still to play.">
+<meta name="theme-color" content="#5E0F2B">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><rect width='16' height='16' fill='%235E0F2B'/><path d='M3 13V9h2v4zm4 0V3h2v10zm4 0V6h2v7z' fill='%23CBE2F2'/></svg>">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..125,400..800&display=swap">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="top">
+  <div class="wrap">
+    <h1>Where will they finish?</h1>
+    <p class="intro" id="intro">Loading the latest forecast.</p>
+    <nav aria-label="Sections">
+      <a href="#table">Final table</a>
+      <a href="#matches">Next matches</a>
+      <a href="#compare">Any two clubs</a>
+      <a href="#accuracy">How accurate is it?</a>
+    </nav>
+  </div>
+</header>
+
+<main class="wrap" id="main" hidden>
+  <section id="table">
+    <h2>Final table forecast</h2>
+    <p class="note">Each strip runs from 1st on the left to 20th on the right. A taller bar means the club
+      finishes there more often, and heights compare within one club only. Choose a club to see its remaining matches.</p>
+    <table class="league">
+      <thead>
+        <tr>
+          <th scope="col" class="num">Now</th>
+          <th scope="col">Club</th>
+          <th scope="col" class="num">Points</th>
+          <th scope="col" class="strip-head">
+            <span class="sr">Finishing position</span>
+            <span class="scale" aria-hidden="true"><span>1st</span><span>4th</span><span>17th</span><span>20th</span></span>
+          </th>
+          <th scope="col" class="num">Final points</th>
+          <th scope="col" class="num">Title</th>
+          <th scope="col" class="num">Top 4</th>
+          <th scope="col" class="num">Down</th>
+        </tr>
+      </thead>
+      <tbody id="rows"></tbody>
+    </table>
+  </section>
+
+  <section id="matches">
+    <h2>Next matches</h2>
+    <p class="key"><span class="home">Home win</span><span class="draw">Draw</span><span class="away">Away win</span></p>
+    <div id="days"></div>
+  </section>
+
+  <section id="compare">
+    <h2>Any two clubs</h2>
+    <p class="note">Chances if they met today, based on recent form.</p>
+    <div class="pickers">
+      <label>At home <select id="pick-home"></select></label>
+      <label>Away <select id="pick-away"></select></label>
+    </div>
+    <div id="result" aria-live="polite"></div>
+  </section>
+
+  <section id="accuracy">
+    <h2>How accurate is it?</h2>
+    <div class="prose">
+      <p>Football is hard to call. Across the 2021-22 to 2025-26 seasons, tested only on matches it had not seen:</p>
+      <ul>
+        <li>The favourite in the bookmakers' odds won 55% of matches. We use those odds for any match that has them, usually the next round.</li>
+        <li>Our own ratings picked 53% correctly. They cover every later match and the two-club comparison.</li>
+        <li>From late December, forecast final points were about 6 off per club on average.</li>
+        <li>74% of clubs ended inside the likely range shown here, which is meant to hold 80%. Treat the ranges as slightly too narrow.</li>
+      </ul>
+      <p>The ratings come from recent goals, shots, corners and betting odds, with newer matches counting most.
+        They do not know directly about injuries, transfers or a new manager.</p>
+      <p>Points deductions count only once they are confirmed.</p>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <p id="updated"></p>
+    <p>Unofficial fan project, not affiliated with the Premier League. Not betting advice.
+      Data from <a href="https://www.football-data.co.uk/">football-data.co.uk</a> and
+      <a href="https://fantasy.premierleague.com/">Fantasy Premier League</a>.
+      <a href="https://github.com/Izzat-Engida/English_PL_Predictor">Source code</a></p>
+  </div>
+</footer>
+<script src="app.js"></script>
+</body>
+</html>

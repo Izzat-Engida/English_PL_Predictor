@@ -8,7 +8,27 @@ top four or going down.
 
 This is an unofficial fan project, not affiliated with the Premier League.
 
-## Run it
+## Live forecast website
+
+**https://izzat-engida.github.io/English_PL_Predictor/**
+
+Forecasts the rest of the real season: every club's likely finish, the chances in each
+remaining match, and a comparison of any two clubs. GitHub Actions refreshes it four times a day.
+
+To run it on your computer:
+
+```bash
+.venv/bin/python update_data.py
+.venv/bin/python forecast.py
+.venv/bin/python -m http.server -d site
+```
+
+Then open http://localhost:8000. Matches with published bookmakers' odds use those odds, which
+are more accurate than the model. Later matches use the model's ratings.
+
+If the league deducts points from a club, add it to `DEDUCTIONS` in `forecast.py`.
+
+## Run the desktop app
 
 You need Python 3 with Tkinter (on Fedora: `sudo dnf install python3-tkinter`).
 
@@ -42,7 +62,7 @@ This downloads the current season's results, shots and odds for the top two divi
 3. Scores are drawn at random from the ratings, with home advantage. Each simulated season
    also shifts the ratings slightly, because they are only estimates.
 
-A simulated season starts from zero points with today's ratings. It does not continue the
+In the desktop app, a simulated season starts from zero points with today's ratings. It does not continue the
 real league table.
 
 ## How accurate is it?
@@ -73,6 +93,8 @@ Run `.venv/bin/python backtest.py` to reproduce the table.
 | File | What it does |
 |---|---|
 | `Football.py` | The app |
+| `forecast.py` | Forecasts the rest of the real season for the website |
+| `site/` | The website |
 | `main.py` | Ratings and season simulation |
 | `backtest.py` | Accuracy tests |
 | `update_data.py` | Downloads the latest matches |
@@ -83,6 +105,7 @@ Run `.venv/bin/python backtest.py` to reproduce the table.
 
 - [Club Football Match Data](https://www.kaggle.com/datasets/adamgbor/club-football-match-data-2000-2025)
   on Kaggle (MIT licence)
+- [Fantasy Premier League](https://fantasy.premierleague.com/) for fixtures and live scores
 - [football-data.co.uk](https://www.football-data.co.uk/) for the 2026-27 season
 - `final_dataset.csv` for 90 matches from 2003 to 2005 that the Kaggle data lacks
 
